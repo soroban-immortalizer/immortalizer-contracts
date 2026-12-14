@@ -32,6 +32,9 @@ fn test_yield_funded_forever_endowment_preserves_principal() {
     let keeper = Address::generate(&env);
     let target = Address::generate(&env);
 
+    client.initialize(&admin);
+    client.set_keeper(&keeper, &true);
+
     let (token_addr, token_sac, token_client) = create_token(&env, &admin);
     token_sac.mint(&sponsor, &10_000);
     token_sac.mint(&yield_source, &500);
@@ -48,12 +51,16 @@ fn test_yield_funded_forever_endowment_preserves_principal() {
         &false,
     );
     assert_eq!(client.get_total_endowments(), 1);
+    assert_eq!(client.get_active_endowments(), 1);
 
     // Harvest 120 tokens of yield
     client.harvest_yield(&yield_source, &target, &120);
 
+    // Advance past cooldown (1000 ledgers)
+    env.ledger().with_mut(|l| l.sequence_number = 101_000);
+
     // Keeper claims bump bounty -> paid from yield, principal stays 10,000
-    let payout = client.claim_bump_bounty(&target, &keeper, &false);
+    let payout = client.claim_bump_bounty(&target, &keeper, &false, &601_000);
     assert_eq!(payout, 50);
     assert_eq!(token_client.balance(&keeper), 50);
 
@@ -79,6 +86,9 @@ fn test_cooldown_prevents_spam_bounties() {
     let keeper = Address::generate(&env);
     let target = Address::generate(&env);
 
+    client.initialize(&admin);
+    client.set_keeper(&keeper, &true);
+
     let (token_addr, token_sac, _) = create_token(&env, &admin);
     token_sac.mint(&sponsor, &5_000);
     token_sac.mint(&yield_source, &500);
@@ -86,10 +96,11 @@ fn test_cooldown_prevents_spam_bounties() {
     client.create_endowment(&sponsor, &target, &token_addr, &5_000, &50_000, &500_000, &50, &1_000, &false);
     client.harvest_yield(&yield_source, &target, &500);
 
-    client.claim_bump_bounty(&target, &keeper, &false);
+    env.ledger().with_mut(|l| l.sequence_number = 101_000);
+    client.claim_bump_bounty(&target, &keeper, &false, &601_000);
     // Second claim only 10 ledgers later (cooldown is 1000) -> panic #5
-    env.ledger().with_mut(|l| l.sequence_number = 100_010);
-    client.claim_bump_bounty(&target, &keeper, &false);
+    env.ledger().with_mut(|l| l.sequence_number = 101_010);
+    client.claim_bump_bounty(&target, &keeper, &false, &601_010);
 }
 
 #[test]
@@ -106,13 +117,17 @@ fn test_restore_bounty_and_principal_fallback() {
     let keeper = Address::generate(&env);
     let target = Address::generate(&env);
 
+    client.initialize(&admin);
+    client.set_keeper(&keeper, &true);
+
     let (token_addr, token_sac, token_client) = create_token(&env, &admin);
     token_sac.mint(&sponsor, &1_000);
 
     // allow_principal_fallback = true, bounty = 40 -> restore pays 80
     client.create_endowment(&sponsor, &target, &token_addr, &1_000, &20_000, &200_000, &40, &500, &true);
 
-    let payout = client.claim_bump_bounty(&target, &keeper, &true);
+    env.ledger().with_mut(|l| l.sequence_number = 200_500);
+    let payout = client.claim_bump_bounty(&target, &keeper, &true, &400_500);
     assert_eq!(payout, 80);
     assert_eq!(token_client.balance(&keeper), 80);
 

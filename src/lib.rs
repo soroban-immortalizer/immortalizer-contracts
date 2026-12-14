@@ -15,6 +15,11 @@ pub enum EndowmentError {
     CooldownActive = 5,
     Unauthorized = 6,
     AlreadyExists = 7,
+    AlreadyInitialized = 8,
+    NotInitialized = 9,
+    Overflow = 10,
+    UnauthorizedKeeper = 11,
+    InvalidProof = 12,
 }
 
 #[contracttype]
@@ -29,17 +34,22 @@ pub struct Endowment {
     pub extend_to_ledgers: u32,
     pub bounty_per_bump: i128,
     pub cooldown_ledgers: u32,
+    pub created_ledger: u32,
     pub last_bump_ledger: u32,
     pub total_bumps: u64,
     pub allow_principal_fallback: bool,
     pub active: bool,
+    pub yield_vault: Option<Address>,
 }
 
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
+    Admin,
+    Keeper(Address),
     Endowment(Address), // target_contract -> Endowment
     TotalEndowments,
+    ActiveEndowments,
 }
 
 #[contractevent]
@@ -68,6 +78,15 @@ pub struct BountyClaimed {
     pub keeper: Address,
     pub payout: i128,
     pub is_restore: bool,
+    pub new_live_until_ledger: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeeperUpdated {
+    #[topic]
+    pub keeper: Address,
+    pub authorized: bool,
 }
 
 #[contractevent]
@@ -79,11 +98,58 @@ pub struct PrincipalWithdrawn {
     pub amount: i128,
 }
 
+const ADMIN_TTL_THRESHOLD: u32 = 50_000;
+const ADMIN_TTL_EXTEND_TO: u32 = 500_000;
+
 #[contract]
 pub struct ForeverEndowmentContract;
 
 #[contractimpl]
 impl ForeverEndowmentContract {
+    /// Initialize the contract admin who can authorize keepers.
+    pub fn initialize(env: Env, admin: Address) -> Result<(), EndowmentError> {
+        admin.require_auth();
+        if env.storage().instance().has(&DataKey::Admin) {
+            return Err(EndowmentError::AlreadyInitialized);
+        }
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage()
+            .instance()
+            .extend_ttl(ADMIN_TTL_THRESHOLD, ADMIN_TTL_EXTEND_TO);
+        Ok(())
+    }
+
+    /// Authorize or revoke a keeper address. Admin-only.
+    pub fn set_keeper(env: Env, keeper: Address, authorized: bool) -> Result<(), EndowmentError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EndowmentError::NotInitialized)?;
+        admin.require_auth();
+
+        let key = DataKey::Keeper(keeper.clone());
+        if authorized {
+            env.storage().persistent().set(&key, &true);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, ADMIN_TTL_THRESHOLD, ADMIN_TTL_EXTEND_TO);
+        } else {
+            env.storage().persistent().remove(&key);
+        }
+
+        KeeperUpdated { keeper, authorized }.publish(&env);
+        Ok(())
+    }
+
+    /// Check if an address is an authorized keeper.
+    pub fn is_keeper(env: Env, keeper: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Keeper(keeper))
+            .unwrap_or(false)
+    }
+
     /// Attach a non-custodial Forever Endowment to a Soroban target_contract.
     /// Principal stays segregated per target_contract and can be withdrawn anytime by `sponsor`.
     #[allow(clippy::too_many_arguments)]
@@ -119,6 +185,7 @@ impl ForeverEndowmentContract {
         let contract_addr = env.current_contract_address();
         token::Client::new(&env, &token).transfer(&sponsor, &contract_addr, &principal);
 
+        let current_ledger = env.ledger().sequence();
         let endowment = Endowment {
             sponsor: sponsor.clone(),
             target_contract: target_contract.clone(),
@@ -129,10 +196,12 @@ impl ForeverEndowmentContract {
             extend_to_ledgers,
             bounty_per_bump,
             cooldown_ledgers,
-            last_bump_ledger: 0,
+            created_ledger: current_ledger,
+            last_bump_ledger: current_ledger,
             total_bumps: 0,
             allow_principal_fallback,
             active: true,
+            yield_vault: None,
         };
 
         env.storage().persistent().set(&key, &endowment);
@@ -148,6 +217,15 @@ impl ForeverEndowmentContract {
         env.storage()
             .instance()
             .set(&DataKey::TotalEndowments, &(count + 1));
+
+        let active_count: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ActiveEndowments)
+            .unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&DataKey::ActiveEndowments, &(active_count + 1));
 
         EndowmentCreated {
             target_contract,
@@ -178,6 +256,9 @@ impl ForeverEndowmentContract {
             .get(&key)
             .ok_or(EndowmentError::EndowmentNotFound)?;
 
+        if endowment.sponsor != sponsor {
+            return Err(EndowmentError::Unauthorized);
+        }
         if !endowment.active {
             return Err(EndowmentError::EndowmentInactive);
         }
@@ -185,7 +266,10 @@ impl ForeverEndowmentContract {
         let contract_addr = env.current_contract_address();
         token::Client::new(&env, &endowment.token).transfer(&sponsor, &contract_addr, &amount);
 
-        endowment.principal += amount;
+        endowment.principal = endowment
+            .principal
+            .checked_add(amount)
+            .ok_or(EndowmentError::Overflow)?;
         env.storage().persistent().set(&key, &endowment);
         env.storage().persistent().extend_ttl(
             &key,
@@ -226,7 +310,10 @@ impl ForeverEndowmentContract {
             &yield_amount,
         );
 
-        endowment.accrued_yield += yield_amount;
+        endowment.accrued_yield = endowment
+            .accrued_yield
+            .checked_add(yield_amount)
+            .ok_or(EndowmentError::Overflow)?;
         env.storage().persistent().set(&key, &endowment);
 
         YieldHarvested {
@@ -239,7 +326,7 @@ impl ForeverEndowmentContract {
         Ok(endowment)
     }
 
-    /// Permissionless keeper bounty claim after extending/restoring `target_contract` TTL.
+    /// Authorized keeper or sponsor bounty claim after extending/restoring `target_contract` TTL.
     /// Pays from `accrued_yield` first; falls back to `principal` only if `allow_principal_fallback` is true.
     /// Restore operations (`is_restore = true`) pay 2x bounty to compensate higher restoration gas.
     pub fn claim_bump_bounty(
@@ -247,6 +334,7 @@ impl ForeverEndowmentContract {
         target_contract: Address,
         keeper: Address,
         is_restore: bool,
+        new_live_until_ledger: u32,
     ) -> Result<i128, EndowmentError> {
         keeper.require_auth();
 
@@ -261,15 +349,31 @@ impl ForeverEndowmentContract {
             return Err(EndowmentError::EndowmentInactive);
         }
 
+        if !Self::is_keeper(env.clone(), keeper.clone()) && keeper != endowment.sponsor {
+            return Err(EndowmentError::UnauthorizedKeeper);
+        }
+
         let current_ledger = env.ledger().sequence();
-        if endowment.last_bump_ledger > 0
-            && current_ledger < endowment.last_bump_ledger + endowment.cooldown_ledgers
-        {
+        let next_allowed = endowment
+            .last_bump_ledger
+            .checked_add(endowment.cooldown_ledgers)
+            .ok_or(EndowmentError::Overflow)?;
+        if current_ledger < next_allowed {
             return Err(EndowmentError::CooldownActive);
         }
 
+        let min_required = current_ledger
+            .checked_add(endowment.min_ttl_ledgers)
+            .ok_or(EndowmentError::Overflow)?;
+        if new_live_until_ledger < min_required {
+            return Err(EndowmentError::InvalidProof);
+        }
+
         let payout = if is_restore {
-            endowment.bounty_per_bump * 2
+            endowment
+                .bounty_per_bump
+                .checked_mul(2)
+                .ok_or(EndowmentError::Overflow)?
         } else {
             endowment.bounty_per_bump
         };
@@ -277,7 +381,10 @@ impl ForeverEndowmentContract {
         if endowment.accrued_yield >= payout {
             endowment.accrued_yield -= payout;
         } else if endowment.allow_principal_fallback {
-            let total_available = endowment.accrued_yield + endowment.principal;
+            let total_available = endowment
+                .accrued_yield
+                .checked_add(endowment.principal)
+                .ok_or(EndowmentError::Overflow)?;
             if total_available < payout {
                 return Err(EndowmentError::InsufficientFunds);
             }
@@ -306,6 +413,7 @@ impl ForeverEndowmentContract {
             keeper,
             payout,
             is_restore,
+            new_live_until_ledger,
         }
         .publish(&env);
 
@@ -344,6 +452,15 @@ impl ForeverEndowmentContract {
             endowment.active = false;
             transfer_out += endowment.accrued_yield;
             endowment.accrued_yield = 0;
+
+            let active_count: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::ActiveEndowments)
+                .unwrap_or(0);
+            env.storage()
+                .instance()
+                .set(&DataKey::ActiveEndowments, &active_count.saturating_sub(1));
         }
 
         let contract_addr = env.current_contract_address();
@@ -371,6 +488,13 @@ impl ForeverEndowmentContract {
         env.storage()
             .instance()
             .get(&DataKey::TotalEndowments)
+            .unwrap_or(0)
+    }
+
+    pub fn get_active_endowments(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::ActiveEndowments)
             .unwrap_or(0)
     }
 }
