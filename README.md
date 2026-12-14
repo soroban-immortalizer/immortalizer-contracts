@@ -6,10 +6,12 @@ Non-custodial **Forever Endowment** Soroban smart contract (`forever-endowment`)
 
 ## Overview
 
-- Sponsors lock principal per `target_contract` via `create_endowment`.
-- Yield sources deposit harvested yield via `harvest_yield`.
-- Permissionless keepers extend or restore the target contract's TTL on Soroban and call `claim_bump_bounty` to receive a bounty paid from `accrued_yield` first (preserving principal).
-- Sponsors can withdraw principal at any time via `withdraw_principal`.
+- **Admin & Authorized Keepers**: `initialize(admin)` sets the admin; `set_keeper(keeper, authorized)` manages authorized keepers (`is_keeper` to query).
+- **Endowments**: Sponsors lock principal per `target_contract` via `create_endowment` and can `top_up` or `withdraw_principal` anytime.
+- **Yield Vault Adapter**: Sponsors can attach an external `YieldVault` (`deposit`, `withdraw`, `harvest`) via `attach_yield_vault`, and anyone can trigger `harvest_from_vault` (or direct `harvest_yield`) to accrue yield.
+- **Verifiable Keeper Bounties**: Authorized keepers (or the sponsor) call `claim_bump_bounty(target_contract, keeper, is_restore, new_live_until_ledger)` after extending/restoring the target contract's TTL, enforcing cooldown from creation and minimum extended ledger proof.
+- **Self-Immortalizing Storage**: All state-mutating entrypoints extend both instance and persistent TTLs.
+- **Read-Only Queries**: `get_endowment`, `get_total_endowments`, `get_active_endowments`, `is_keeper`.
 
 ## Error Codes (`EndowmentError`)
 
@@ -20,6 +22,11 @@ Non-custodial **Forever Endowment** Soroban smart contract (`forever-endowment`)
 - `5`: `CooldownActive`
 - `6`: `Unauthorized`
 - `7`: `AlreadyExists`
+- `8`: `AlreadyInitialized`
+- `9`: `NotInitialized`
+- `10`: `Overflow`
+- `11`: `UnauthorizedKeeper`
+- `12`: `InvalidProof`
 
 ## Build, Test & Deploy
 
@@ -28,7 +35,12 @@ cargo test
 stellar contract build
 ```
 
-Deploy to Testnet:
+Deploy and initialize on Testnet using the helper script:
+```bash
+NETWORK=testnet STELLAR_ACCOUNT=<YOUR_IDENTITY> KEEPER_ADDRESS=<G...> ./scripts/deploy.sh
+```
+
+Or manually:
 ```bash
 stellar contract deploy \
   --wasm target/wasm32v1-none/release/forever_endowment.wasm \
