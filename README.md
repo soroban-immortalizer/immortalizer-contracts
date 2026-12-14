@@ -227,6 +227,18 @@ The script prints the `export ENDOWMENT_CONTRACT_ID_<NETWORK>=C...` line to pass
 
 ---
 
+## Live Testnet Deployment
+
+| Field | Value |
+|---|---|
+| **Network** | Stellar Testnet (`Test SDF Network ; September 2015`) |
+| **Contract ID** | `CBGOIMG7CSLOZS2GGQDUKSHUJH7U6JG3KT4SSGNDTYAOTLHIE4VB5YG7` |
+| **Admin / Initial Keeper** | `GBPBD6JYO234NRIMHQBEY4QXM5ROCVCYCRZTFSOEKXBD23KQBAB3BXX5` |
+| **WASM Hash** | `17ce6e7fe2d4b5161c31517609554381de1a33cbfa92b40e29593d115a6aab2a` |
+| **Explorer** | [Stellar Expert (Testnet)](https://stellar.expert/explorer/testnet/contract/CBGOIMG7CSLOZS2GGQDUKSHUJH7U6JG3KT4SSGNDTYAOTLHIE4VB5YG7) |
+
+---
+
 ## License
 
 Licensed under the [MIT License](./LICENSE).
