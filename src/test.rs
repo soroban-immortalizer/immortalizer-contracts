@@ -7,7 +7,10 @@ use soroban_sdk::{
     Address, Env,
 };
 
-fn create_token<'a>(env: &Env, admin: &Address) -> (Address, StellarAssetClient<'a>, TokenClient<'a>) {
+fn create_token<'a>(
+    env: &Env,
+    admin: &Address,
+) -> (Address, StellarAssetClient<'a>, TokenClient<'a>) {
     let sac = env.register_stellar_asset_contract_v2(admin.clone());
     let addr = sac.address();
     (
@@ -93,7 +96,17 @@ fn test_cooldown_prevents_spam_bounties() {
     token_sac.mint(&sponsor, &5_000);
     token_sac.mint(&yield_source, &500);
 
-    client.create_endowment(&sponsor, &target, &token_addr, &5_000, &50_000, &500_000, &50, &1_000, &false);
+    client.create_endowment(
+        &sponsor,
+        &target,
+        &token_addr,
+        &5_000,
+        &50_000,
+        &500_000,
+        &50,
+        &1_000,
+        &false,
+    );
     client.harvest_yield(&yield_source, &target, &500);
 
     env.ledger().with_mut(|l| l.sequence_number = 101_000);
@@ -124,7 +137,17 @@ fn test_restore_bounty_and_principal_fallback() {
     token_sac.mint(&sponsor, &1_000);
 
     // allow_principal_fallback = true, bounty = 40 -> restore pays 80
-    client.create_endowment(&sponsor, &target, &token_addr, &1_000, &20_000, &200_000, &40, &500, &true);
+    client.create_endowment(
+        &sponsor,
+        &target,
+        &token_addr,
+        &1_000,
+        &20_000,
+        &200_000,
+        &40,
+        &500,
+        &true,
+    );
 
     env.ledger().with_mut(|l| l.sequence_number = 200_500);
     let payout = client.claim_bump_bounty(&target, &keeper, &true, &400_500);
@@ -150,7 +173,17 @@ fn test_withdraw_principal_exits_cleanly() {
     let (token_addr, token_sac, token_client) = create_token(&env, &admin);
     token_sac.mint(&sponsor, &2_000);
 
-    client.create_endowment(&sponsor, &target, &token_addr, &2_000, &20_000, &200_000, &25, &500, &false);
+    client.create_endowment(
+        &sponsor,
+        &target,
+        &token_addr,
+        &2_000,
+        &20_000,
+        &200_000,
+        &25,
+        &500,
+        &false,
+    );
     client.withdraw_principal(&sponsor, &target, &2_000);
 
     assert_eq!(token_client.balance(&sponsor), 2_000);
@@ -177,7 +210,17 @@ fn test_unauthorized_keeper_rejected() {
     let (token_addr, token_sac, _) = create_token(&env, &admin);
     token_sac.mint(&sponsor, &1_000);
 
-    client.create_endowment(&sponsor, &target, &token_addr, &1_000, &20_000, &200_000, &40, &500, &true);
+    client.create_endowment(
+        &sponsor,
+        &target,
+        &token_addr,
+        &1_000,
+        &20_000,
+        &200_000,
+        &40,
+        &500,
+        &true,
+    );
 
     env.ledger().with_mut(|l| l.sequence_number = 100_500);
     client.claim_bump_bounty(&target, &rogue_keeper, &false, &300_500);
@@ -204,7 +247,17 @@ fn test_immediate_bounty_claim_after_creation_rejected_by_cooldown() {
     let (token_addr, token_sac, _) = create_token(&env, &admin);
     token_sac.mint(&sponsor, &1_000);
 
-    client.create_endowment(&sponsor, &target, &token_addr, &1_000, &20_000, &200_000, &40, &500, &true);
+    client.create_endowment(
+        &sponsor,
+        &target,
+        &token_addr,
+        &1_000,
+        &20_000,
+        &200_000,
+        &40,
+        &500,
+        &true,
+    );
     // Attempt immediate claim at creation ledger -> Error #5 (CooldownActive)
     client.claim_bump_bounty(&target, &keeper, &false, &300_000);
 }
@@ -230,7 +283,17 @@ fn test_invalid_ttl_proof_rejected() {
     let (token_addr, token_sac, _) = create_token(&env, &admin);
     token_sac.mint(&sponsor, &1_000);
 
-    client.create_endowment(&sponsor, &target, &token_addr, &1_000, &20_000, &200_000, &40, &500, &true);
+    client.create_endowment(
+        &sponsor,
+        &target,
+        &token_addr,
+        &1_000,
+        &20_000,
+        &200_000,
+        &40,
+        &500,
+        &true,
+    );
 
     env.ledger().with_mut(|l| l.sequence_number = 100_500);
     // new_live_until_ledger (110_000) < current_ledger (100_500) + min_ttl_ledgers (20_000)
@@ -255,7 +318,17 @@ fn test_non_sponsor_top_up_rejected() {
     token_sac.mint(&sponsor, &1_000);
     token_sac.mint(&attacker, &500);
 
-    client.create_endowment(&sponsor, &target, &token_addr, &1_000, &20_000, &200_000, &40, &500, &false);
+    client.create_endowment(
+        &sponsor,
+        &target,
+        &token_addr,
+        &1_000,
+        &20_000,
+        &200_000,
+        &40,
+        &500,
+        &false,
+    );
     client.top_up(&attacker, &target, &500);
 }
 
@@ -276,7 +349,17 @@ fn test_non_sponsor_withdraw_rejected() {
     let (token_addr, token_sac, _) = create_token(&env, &admin);
     token_sac.mint(&sponsor, &1_000);
 
-    client.create_endowment(&sponsor, &target, &token_addr, &1_000, &20_000, &200_000, &40, &500, &false);
+    client.create_endowment(
+        &sponsor,
+        &target,
+        &token_addr,
+        &1_000,
+        &20_000,
+        &200_000,
+        &40,
+        &500,
+        &false,
+    );
     client.withdraw_principal(&attacker, &target, &500);
 }
 
@@ -351,7 +434,17 @@ fn test_yield_vault_adapter_deposit_harvest_and_withdraw() {
     token_sac.mint(&vault_id, &1_000);
     vault_client.init(&token_addr, &150);
 
-    client.create_endowment(&sponsor, &target, &token_addr, &5_000, &20_000, &200_000, &50, &500, &false);
+    client.create_endowment(
+        &sponsor,
+        &target,
+        &token_addr,
+        &5_000,
+        &20_000,
+        &200_000,
+        &50,
+        &500,
+        &false,
+    );
     let attached = client.attach_yield_vault(&sponsor, &target, &vault_id);
     assert_eq!(attached.yield_vault, Some(vault_id.clone()));
     assert_eq!(token_client.balance(&vault_id), 6_000);
@@ -390,8 +483,28 @@ fn test_active_endowments_count_tracks_lifecycle() {
     let (token_addr, token_sac, _) = create_token(&env, &admin);
     token_sac.mint(&sponsor, &3_000);
 
-    client.create_endowment(&sponsor, &target1, &token_addr, &1_000, &20_000, &200_000, &25, &500, &false);
-    client.create_endowment(&sponsor, &target2, &token_addr, &2_000, &20_000, &200_000, &25, &500, &false);
+    client.create_endowment(
+        &sponsor,
+        &target1,
+        &token_addr,
+        &1_000,
+        &20_000,
+        &200_000,
+        &25,
+        &500,
+        &false,
+    );
+    client.create_endowment(
+        &sponsor,
+        &target2,
+        &token_addr,
+        &2_000,
+        &20_000,
+        &200_000,
+        &25,
+        &500,
+        &false,
+    );
     assert_eq!(client.get_total_endowments(), 2);
     assert_eq!(client.get_active_endowments(), 2);
 

@@ -619,7 +619,11 @@ impl ForeverEndowmentContract {
                 .set(&DataKey::ActiveEndowments, &active_count.saturating_sub(1));
         }
 
-        token::Client::new(&env, &endowment.token).transfer(&contract_addr, &sponsor, &transfer_out);
+        token::Client::new(&env, &endowment.token).transfer(
+            &contract_addr,
+            &sponsor,
+            &transfer_out,
+        );
 
         env.storage().persistent().set(&key, &endowment);
         if endowment.active {
