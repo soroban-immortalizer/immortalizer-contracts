@@ -32,4 +32,6 @@ jobs:
         run: cargo test
 
       - name: Build Soroban WASM
+        env:
+          STELLAR_CLI_VERSION: "30.0.1"
         run: cargo build --target wasm32v1-none --release
