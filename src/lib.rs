@@ -1,7 +1,9 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, Env,
+    auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
+    contract, contracterror, contractevent, contractimpl, contracttype, token, vec, Address, Env,
+    IntoVal, Symbol,
 };
 
 #[contracterror]
@@ -113,6 +115,26 @@ fn extend_self_ttls(env: &Env, key: &DataKey, threshold: u32, extend_to: u32) {
     env.storage()
         .persistent()
         .extend_ttl(key, threshold, extend_to);
+}
+
+fn authorize_vault_transfer(
+    env: &Env,
+    token_addr: &Address,
+    from: &Address,
+    vault: &Address,
+    amount: i128,
+) {
+    env.authorize_as_current_contract(vec![
+        env,
+        InvokerContractAuthEntry::Contract(SubContractInvocation {
+            context: ContractContext {
+                contract: token_addr.clone(),
+                fn_name: Symbol::new(env, "transfer"),
+                args: (from.clone(), vault.clone(), amount).into_val(env),
+            },
+            sub_invocations: vec![env],
+        }),
+    ]);
 }
 
 #[contract]
@@ -279,6 +301,7 @@ impl ForeverEndowmentContract {
         token::Client::new(&env, &endowment.token).transfer(&sponsor, &contract_addr, &amount);
 
         if let Some(vault) = endowment.yield_vault.clone() {
+            authorize_vault_transfer(&env, &endowment.token, &contract_addr, &vault, amount);
             YieldVaultClient::new(&env, &vault).deposit(&contract_addr, &amount);
         }
 
@@ -324,6 +347,13 @@ impl ForeverEndowmentContract {
         }
 
         let contract_addr = env.current_contract_address();
+        authorize_vault_transfer(
+            &env,
+            &endowment.token,
+            &contract_addr,
+            &vault,
+            endowment.principal,
+        );
         YieldVaultClient::new(&env, &vault).deposit(&contract_addr, &endowment.principal);
 
         endowment.yield_vault = Some(vault);
