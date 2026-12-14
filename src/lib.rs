@@ -101,6 +101,20 @@ pub struct PrincipalWithdrawn {
 const ADMIN_TTL_THRESHOLD: u32 = 50_000;
 const ADMIN_TTL_EXTEND_TO: u32 = 500_000;
 
+#[soroban_sdk::contractclient(name = "YieldVaultClient")]
+pub trait YieldVault {
+    fn deposit(env: Env, from: Address, amount: i128);
+    fn withdraw(env: Env, to: Address, amount: i128) -> i128;
+    fn harvest(env: Env, to: Address) -> i128;
+}
+
+fn extend_self_ttls(env: &Env, key: &DataKey, threshold: u32, extend_to: u32) {
+    env.storage().instance().extend_ttl(threshold, extend_to);
+    env.storage()
+        .persistent()
+        .extend_ttl(key, threshold, extend_to);
+}
+
 #[contract]
 pub struct ForeverEndowmentContract;
 
@@ -205,9 +219,7 @@ impl ForeverEndowmentContract {
         };
 
         env.storage().persistent().set(&key, &endowment);
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, min_ttl_ledgers, extend_to_ledgers);
+        extend_self_ttls(&env, &key, min_ttl_ledgers, extend_to_ledgers);
 
         let count: u64 = env
             .storage()
@@ -266,16 +278,112 @@ impl ForeverEndowmentContract {
         let contract_addr = env.current_contract_address();
         token::Client::new(&env, &endowment.token).transfer(&sponsor, &contract_addr, &amount);
 
+        if let Some(vault) = endowment.yield_vault.clone() {
+            YieldVaultClient::new(&env, &vault).deposit(&contract_addr, &amount);
+        }
+
         endowment.principal = endowment
             .principal
             .checked_add(amount)
             .ok_or(EndowmentError::Overflow)?;
         env.storage().persistent().set(&key, &endowment);
-        env.storage().persistent().extend_ttl(
+        extend_self_ttls(
+            &env,
             &key,
             endowment.min_ttl_ledgers,
             endowment.extend_to_ledgers,
         );
+
+        Ok(endowment)
+    }
+
+    /// Attach an external YieldVault adapter and deposit the endowment's principal into it.
+    pub fn attach_yield_vault(
+        env: Env,
+        sponsor: Address,
+        target_contract: Address,
+        vault: Address,
+    ) -> Result<Endowment, EndowmentError> {
+        sponsor.require_auth();
+
+        let key = DataKey::Endowment(target_contract.clone());
+        let mut endowment: Endowment = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EndowmentError::EndowmentNotFound)?;
+
+        if endowment.sponsor != sponsor {
+            return Err(EndowmentError::Unauthorized);
+        }
+        if !endowment.active {
+            return Err(EndowmentError::EndowmentInactive);
+        }
+        if endowment.yield_vault.is_some() {
+            return Err(EndowmentError::InvalidConfig);
+        }
+
+        let contract_addr = env.current_contract_address();
+        YieldVaultClient::new(&env, &vault).deposit(&contract_addr, &endowment.principal);
+
+        endowment.yield_vault = Some(vault);
+        env.storage().persistent().set(&key, &endowment);
+        extend_self_ttls(
+            &env,
+            &key,
+            endowment.min_ttl_ledgers,
+            endowment.extend_to_ledgers,
+        );
+
+        Ok(endowment)
+    }
+
+    /// Permissionlessly harvest yield from the attached YieldVault adapter into `accrued_yield`.
+    pub fn harvest_from_vault(
+        env: Env,
+        target_contract: Address,
+    ) -> Result<Endowment, EndowmentError> {
+        let key = DataKey::Endowment(target_contract.clone());
+        let mut endowment: Endowment = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EndowmentError::EndowmentNotFound)?;
+
+        if !endowment.active {
+            return Err(EndowmentError::EndowmentInactive);
+        }
+
+        let vault = endowment
+            .yield_vault
+            .clone()
+            .ok_or(EndowmentError::InvalidConfig)?;
+
+        let contract_addr = env.current_contract_address();
+        let harvested = YieldVaultClient::new(&env, &vault).harvest(&contract_addr);
+        if harvested > 0 {
+            endowment.accrued_yield = endowment
+                .accrued_yield
+                .checked_add(harvested)
+                .ok_or(EndowmentError::Overflow)?;
+        }
+
+        env.storage().persistent().set(&key, &endowment);
+        extend_self_ttls(
+            &env,
+            &key,
+            endowment.min_ttl_ledgers,
+            endowment.extend_to_ledgers,
+        );
+
+        if harvested > 0 {
+            YieldHarvested {
+                target_contract,
+                yield_amount: harvested,
+                new_accrued_yield: endowment.accrued_yield,
+            }
+            .publish(&env);
+        }
 
         Ok(endowment)
     }
@@ -315,6 +423,12 @@ impl ForeverEndowmentContract {
             .checked_add(yield_amount)
             .ok_or(EndowmentError::Overflow)?;
         env.storage().persistent().set(&key, &endowment);
+        extend_self_ttls(
+            &env,
+            &key,
+            endowment.min_ttl_ledgers,
+            endowment.extend_to_ledgers,
+        );
 
         YieldHarvested {
             target_contract,
@@ -391,6 +505,12 @@ impl ForeverEndowmentContract {
             let remainder = payout - endowment.accrued_yield;
             endowment.accrued_yield = 0;
             endowment.principal -= remainder;
+            if remainder > 0 {
+                if let Some(vault) = endowment.yield_vault.clone() {
+                    let contract_addr = env.current_contract_address();
+                    YieldVaultClient::new(&env, &vault).withdraw(&contract_addr, &remainder);
+                }
+            }
         } else {
             return Err(EndowmentError::InsufficientFunds);
         }
@@ -402,7 +522,8 @@ impl ForeverEndowmentContract {
         token::Client::new(&env, &endowment.token).transfer(&contract_addr, &keeper, &payout);
 
         env.storage().persistent().set(&key, &endowment);
-        env.storage().persistent().extend_ttl(
+        extend_self_ttls(
+            &env,
             &key,
             endowment.min_ttl_ledgers,
             endowment.extend_to_ledgers,
@@ -446,6 +567,11 @@ impl ForeverEndowmentContract {
             return Err(EndowmentError::InsufficientFunds);
         }
 
+        let contract_addr = env.current_contract_address();
+        if let Some(vault) = endowment.yield_vault.clone() {
+            YieldVaultClient::new(&env, &vault).withdraw(&contract_addr, &amount);
+        }
+
         endowment.principal -= amount;
         let mut transfer_out = amount;
         if endowment.principal == 0 {
@@ -463,10 +589,17 @@ impl ForeverEndowmentContract {
                 .set(&DataKey::ActiveEndowments, &active_count.saturating_sub(1));
         }
 
-        let contract_addr = env.current_contract_address();
         token::Client::new(&env, &endowment.token).transfer(&contract_addr, &sponsor, &transfer_out);
 
         env.storage().persistent().set(&key, &endowment);
+        if endowment.active {
+            extend_self_ttls(
+                &env,
+                &key,
+                endowment.min_ttl_ledgers,
+                endowment.extend_to_ledgers,
+            );
+        }
 
         PrincipalWithdrawn {
             target_contract,
