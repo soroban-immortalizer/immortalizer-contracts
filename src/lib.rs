@@ -174,6 +174,10 @@ impl ForeverEndowmentContract {
             env.storage().persistent().remove(&key);
         }
 
+        env.storage()
+            .instance()
+            .extend_ttl(ADMIN_TTL_THRESHOLD, ADMIN_TTL_EXTEND_TO);
+
         KeeperUpdated { keeper, authorized }.publish(&env);
         Ok(())
     }
@@ -248,18 +252,22 @@ impl ForeverEndowmentContract {
             .instance()
             .get(&DataKey::TotalEndowments)
             .unwrap_or(0);
+        let next_count = count.checked_add(1).ok_or(EndowmentError::Overflow)?;
         env.storage()
             .instance()
-            .set(&DataKey::TotalEndowments, &(count + 1));
+            .set(&DataKey::TotalEndowments, &next_count);
 
         let active_count: u64 = env
             .storage()
             .instance()
             .get(&DataKey::ActiveEndowments)
             .unwrap_or(0);
+        let next_active = active_count
+            .checked_add(1)
+            .ok_or(EndowmentError::Overflow)?;
         env.storage()
             .instance()
-            .set(&DataKey::ActiveEndowments, &(active_count + 1));
+            .set(&DataKey::ActiveEndowments, &next_active);
 
         EndowmentCreated {
             target_contract,
@@ -538,7 +546,11 @@ impl ForeverEndowmentContract {
             if remainder > 0 {
                 if let Some(vault) = endowment.yield_vault.clone() {
                     let contract_addr = env.current_contract_address();
-                    YieldVaultClient::new(&env, &vault).withdraw(&contract_addr, &remainder);
+                    let withdrawn =
+                        YieldVaultClient::new(&env, &vault).withdraw(&contract_addr, &remainder);
+                    if withdrawn < remainder {
+                        return Err(EndowmentError::InsufficientFunds);
+                    }
                 }
             }
         } else {
@@ -546,7 +558,10 @@ impl ForeverEndowmentContract {
         }
 
         endowment.last_bump_ledger = current_ledger;
-        endowment.total_bumps += 1;
+        endowment.total_bumps = endowment
+            .total_bumps
+            .checked_add(1)
+            .ok_or(EndowmentError::Overflow)?;
 
         let contract_addr = env.current_contract_address();
         token::Client::new(&env, &endowment.token).transfer(&contract_addr, &keeper, &payout);
@@ -593,20 +608,28 @@ impl ForeverEndowmentContract {
         if endowment.sponsor != sponsor {
             return Err(EndowmentError::Unauthorized);
         }
+        if !endowment.active {
+            return Err(EndowmentError::EndowmentInactive);
+        }
         if amount > endowment.principal {
             return Err(EndowmentError::InsufficientFunds);
         }
 
         let contract_addr = env.current_contract_address();
         if let Some(vault) = endowment.yield_vault.clone() {
-            YieldVaultClient::new(&env, &vault).withdraw(&contract_addr, &amount);
+            let withdrawn = YieldVaultClient::new(&env, &vault).withdraw(&contract_addr, &amount);
+            if withdrawn < amount {
+                return Err(EndowmentError::InsufficientFunds);
+            }
         }
 
         endowment.principal -= amount;
         let mut transfer_out = amount;
         if endowment.principal == 0 {
             endowment.active = false;
-            transfer_out += endowment.accrued_yield;
+            transfer_out = transfer_out
+                .checked_add(endowment.accrued_yield)
+                .ok_or(EndowmentError::Overflow)?;
             endowment.accrued_yield = 0;
 
             let active_count: u64 = env
