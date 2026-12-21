@@ -100,6 +100,37 @@ pub struct PrincipalWithdrawn {
     pub amount: i128,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EndowmentConfigUpdated {
+    #[topic]
+    pub target_contract: Address,
+    pub sponsor: Address,
+    pub min_ttl_ledgers: u32,
+    pub extend_to_ledgers: u32,
+    pub bounty_per_bump: i128,
+    pub cooldown_ledgers: u32,
+    pub allow_principal_fallback: bool,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldVaultDetached {
+    #[topic]
+    pub target_contract: Address,
+    pub sponsor: Address,
+    pub vault: Address,
+    pub principal_returned: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferred {
+    #[topic]
+    pub previous_admin: Address,
+    pub new_admin: Address,
+}
+
 const ADMIN_TTL_THRESHOLD: u32 = 50_000;
 const ADMIN_TTL_EXTEND_TO: u32 = 500_000;
 
@@ -188,6 +219,34 @@ impl ForeverEndowmentContract {
             .persistent()
             .get(&DataKey::Keeper(keeper))
             .unwrap_or(false)
+    }
+
+    /// Return the current admin address if initialized.
+    pub fn get_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Admin)
+    }
+
+    /// Rotate the contract admin address. Current admin-only.
+    pub fn transfer_admin(env: Env, new_admin: Address) -> Result<(), EndowmentError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EndowmentError::NotInitialized)?;
+        admin.require_auth();
+
+        env.storage().instance().set(&DataKey::Admin, &new_admin);
+        env.storage()
+            .instance()
+            .extend_ttl(ADMIN_TTL_THRESHOLD, ADMIN_TTL_EXTEND_TO);
+
+        AdminTransferred {
+            previous_admin: admin,
+            new_admin,
+        }
+        .publish(&env);
+
+        Ok(())
     }
 
     /// Attach a non-custodial Forever Endowment to a Soroban target_contract.
@@ -372,6 +431,114 @@ impl ForeverEndowmentContract {
             endowment.min_ttl_ledgers,
             endowment.extend_to_ledgers,
         );
+
+        Ok(endowment)
+    }
+
+    /// Sponsor updates TTL thresholds, bounty, cooldown, or principal fallback policy on an active endowment.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_config(
+        env: Env,
+        sponsor: Address,
+        target_contract: Address,
+        min_ttl_ledgers: u32,
+        extend_to_ledgers: u32,
+        bounty_per_bump: i128,
+        cooldown_ledgers: u32,
+        allow_principal_fallback: bool,
+    ) -> Result<Endowment, EndowmentError> {
+        sponsor.require_auth();
+
+        if bounty_per_bump <= 0 || min_ttl_ledgers == 0 || extend_to_ledgers <= min_ttl_ledgers {
+            return Err(EndowmentError::InvalidConfig);
+        }
+
+        let key = DataKey::Endowment(target_contract.clone());
+        let mut endowment: Endowment = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EndowmentError::EndowmentNotFound)?;
+
+        if endowment.sponsor != sponsor {
+            return Err(EndowmentError::Unauthorized);
+        }
+        if !endowment.active {
+            return Err(EndowmentError::EndowmentInactive);
+        }
+
+        endowment.min_ttl_ledgers = min_ttl_ledgers;
+        endowment.extend_to_ledgers = extend_to_ledgers;
+        endowment.bounty_per_bump = bounty_per_bump;
+        endowment.cooldown_ledgers = cooldown_ledgers;
+        endowment.allow_principal_fallback = allow_principal_fallback;
+
+        env.storage().persistent().set(&key, &endowment);
+        extend_self_ttls(&env, &key, min_ttl_ledgers, extend_to_ledgers);
+
+        EndowmentConfigUpdated {
+            target_contract,
+            sponsor,
+            min_ttl_ledgers,
+            extend_to_ledgers,
+            bounty_per_bump,
+            cooldown_ledgers,
+            allow_principal_fallback,
+        }
+        .publish(&env);
+
+        Ok(endowment)
+    }
+
+    /// Detach an external YieldVault adapter and return the full principal to this contract.
+    pub fn detach_yield_vault(
+        env: Env,
+        sponsor: Address,
+        target_contract: Address,
+    ) -> Result<Endowment, EndowmentError> {
+        sponsor.require_auth();
+
+        let key = DataKey::Endowment(target_contract.clone());
+        let mut endowment: Endowment = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EndowmentError::EndowmentNotFound)?;
+
+        if endowment.sponsor != sponsor {
+            return Err(EndowmentError::Unauthorized);
+        }
+        if !endowment.active {
+            return Err(EndowmentError::EndowmentInactive);
+        }
+
+        let vault = endowment
+            .yield_vault
+            .clone()
+            .ok_or(EndowmentError::InvalidConfig)?;
+        let contract_addr = env.current_contract_address();
+        let withdrawn =
+            YieldVaultClient::new(&env, &vault).withdraw(&contract_addr, &endowment.principal);
+        if withdrawn < endowment.principal {
+            return Err(EndowmentError::InsufficientFunds);
+        }
+
+        endowment.yield_vault = None;
+        env.storage().persistent().set(&key, &endowment);
+        extend_self_ttls(
+            &env,
+            &key,
+            endowment.min_ttl_ledgers,
+            endowment.extend_to_ledgers,
+        );
+
+        YieldVaultDetached {
+            target_contract,
+            sponsor,
+            vault,
+            principal_returned: withdrawn,
+        }
+        .publish(&env);
 
         Ok(endowment)
     }
