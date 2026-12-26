@@ -78,6 +78,7 @@ All 13 exported functions in [`src/lib.rs`](./src/lib.rs):
 | `harvest_from_vault` | `target_contract: Address` | Permissionless | Calls `YieldVaultClient::harvest(&contract_addr)` and credits returned yield to `accrued_yield`; emits `YieldHarvested` when `harvested > 0`. |
 | `harvest_yield` | `yield_source: Address, target_contract: Address, yield_amount: i128` | `yield_source` | Direct yield deposit from `yield_source` into `accrued_yield`; extends TTLs and emits `YieldHarvested`. |
 | `claim_bump_bounty` | `target_contract: Address, keeper: Address, is_restore: bool, new_live_until_ledger: u32` | `keeper` (must be authorized keeper or `endowment.sponsor`) | Enforces cooldown (`current_ledger >= last_bump_ledger + cooldown_ledgers`) and TTL proof (`new_live_until_ledger >= current_ledger + min_ttl_ledgers`). Pays `bounty_per_bump` (or `2 * bounty_per_bump` if `is_restore == true`) from `accrued_yield` first, falling back to `principal` (withdrawing from `yield_vault` if needed) only when `allow_principal_fallback == true`. |
+| `execute_bump` | `target_contract: Address, caller: Address` | `caller` (permissionless) | Atomically extends `target_contract`'s instance and WASM code TTL on-chain via `env.deployer().extend_ttl` and pays 1x `bounty_per_bump` to `caller` after cooldown. |
 | `withdraw_principal` | `sponsor: Address, target_contract: Address, amount: i128` | `sponsor` (must match `endowment.sponsor`) | Withdraws `amount` from `yield_vault` if attached, deducts from `principal`, and transfers to `sponsor`. On full withdrawal (`principal == 0`), deactivates the endowment, sweeps remaining `accrued_yield`, and decrements `ActiveEndowments`. |
 | `get_endowment` | `target_contract: Address` | None (read-only) | Returns `Option<Endowment>` for `target_contract`. |
 | `get_total_endowments` | — | None (read-only) | Returns `u64` total endowments ever created. |
@@ -138,6 +139,12 @@ pub trait YieldVault {
 When `attach_yield_vault` or `top_up` calls `vault.deposit(&contract_addr, &amount)`, `ForeverEndowmentContract` calls `env.authorize_as_current_contract(...)` for the sub-invocation `token.transfer(contract_addr, vault, amount)` so the vault can pull tokens securely without extra approvals.
 
 ---
+
+### Reference `TreasuryYieldVault` Crate
+A deployable reference implementation of the `YieldVault` trait is included at [`yield-vault/`](./yield-vault/src/lib.rs) (`treasury-yield-vault`), supporting `initialize`, `deposit`, `withdraw`, `fund_yield`, `harvest`, and `get_vault_state`. Run its tests with:
+```bash
+cd yield-vault && cargo test
+```
 
 ## Contract Events
 
