@@ -766,3 +766,89 @@ fn test_withdraw_inactive_endowment_rejected() {
     client.withdraw_principal(&sponsor, &target, &2_000);
     client.withdraw_principal(&sponsor, &target, &1);
 }
+
+#[test]
+fn test_execute_bump_permissionless_extends_target_and_pays_caller() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(ForeverEndowmentContract, ());
+    let client = ForeverEndowmentContractClient::new(&env, &contract_id);
+    // Register a real deployed contract as the target so env.deployer().extend_ttl() executes on-chain.
+    let target = env.register(ForeverEndowmentContract, ());
+
+    let admin = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    let yield_source = Address::generate(&env);
+    let random_caller = Address::generate(&env);
+
+    let (token_addr, token_sac, token_client) = create_token(&env, &admin);
+    token_sac.mint(&sponsor, &5_000);
+    token_sac.mint(&yield_source, &500);
+
+    client.initialize(&admin);
+    client.create_endowment(
+        &sponsor,
+        &target,
+        &token_addr,
+        &5_000,
+        &20_000,
+        &200_000,
+        &25,
+        &500,
+        &false,
+    );
+    client.harvest_yield(&yield_source, &target, &100);
+
+    // Advance past cooldown_ledgers (500)
+    env.ledger().with_mut(|li| {
+        li.sequence_number += 500;
+    });
+
+    assert!(!client.is_keeper(&random_caller));
+    let payout = client.execute_bump(&target, &random_caller);
+    assert_eq!(payout, 25);
+    assert_eq!(token_client.balance(&random_caller), 25);
+
+    let state = client.get_endowment(&target).unwrap();
+    assert_eq!(state.total_bumps, 1);
+    assert_eq!(state.accrued_yield, 75);
+    assert_eq!(state.principal, 5_000);
+}
+
+#[test]
+#[should_panic(expected = "Error(Contract, #5)")]
+fn test_execute_bump_respects_cooldown() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(ForeverEndowmentContract, ());
+    let client = ForeverEndowmentContractClient::new(&env, &contract_id);
+    let target = env.register(ForeverEndowmentContract, ());
+
+    let admin = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    let yield_source = Address::generate(&env);
+    let random_caller = Address::generate(&env);
+
+    let (token_addr, token_sac, _) = create_token(&env, &admin);
+    token_sac.mint(&sponsor, &5_000);
+    token_sac.mint(&yield_source, &500);
+
+    client.initialize(&admin);
+    client.create_endowment(
+        &sponsor,
+        &target,
+        &token_addr,
+        &5_000,
+        &20_000,
+        &200_000,
+        &25,
+        &500,
+        &false,
+    );
+    client.harvest_yield(&yield_source, &target, &100);
+
+    // Immediately calling execute_bump before cooldown_ledgers (500) should fail with CooldownActive (#5)
+    client.execute_bump(&target, &random_caller);
+}

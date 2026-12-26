@@ -168,6 +168,81 @@ fn authorize_vault_transfer(
     ]);
 }
 
+fn payout_bounty(
+    env: &Env,
+    key: &DataKey,
+    target_contract: Address,
+    keeper: Address,
+    is_restore: bool,
+    new_live_until_ledger: u32,
+    current_ledger: u32,
+    endowment: &mut Endowment,
+) -> Result<i128, EndowmentError> {
+    let payout = if is_restore {
+        endowment
+            .bounty_per_bump
+            .checked_mul(2)
+            .ok_or(EndowmentError::Overflow)?
+    } else {
+        endowment.bounty_per_bump
+    };
+
+    if endowment.accrued_yield >= payout {
+        endowment.accrued_yield -= payout;
+    } else if endowment.allow_principal_fallback {
+        let total_available = endowment
+            .accrued_yield
+            .checked_add(endowment.principal)
+            .ok_or(EndowmentError::Overflow)?;
+        if total_available < payout {
+            return Err(EndowmentError::InsufficientFunds);
+        }
+        let remainder = payout - endowment.accrued_yield;
+        endowment.accrued_yield = 0;
+        endowment.principal -= remainder;
+        if remainder > 0 {
+            if let Some(vault) = endowment.yield_vault.clone() {
+                let contract_addr = env.current_contract_address();
+                let withdrawn =
+                    YieldVaultClient::new(env, &vault).withdraw(&contract_addr, &remainder);
+                if withdrawn < remainder {
+                    return Err(EndowmentError::InsufficientFunds);
+                }
+            }
+        }
+    } else {
+        return Err(EndowmentError::InsufficientFunds);
+    }
+
+    endowment.last_bump_ledger = current_ledger;
+    endowment.total_bumps = endowment
+        .total_bumps
+        .checked_add(1)
+        .ok_or(EndowmentError::Overflow)?;
+
+    let contract_addr = env.current_contract_address();
+    token::Client::new(env, &endowment.token).transfer(&contract_addr, &keeper, &payout);
+
+    env.storage().persistent().set(key, endowment);
+    extend_self_ttls(
+        env,
+        key,
+        endowment.min_ttl_ledgers,
+        endowment.extend_to_ledgers,
+    );
+
+    BountyClaimed {
+        target_contract,
+        keeper,
+        payout,
+        is_restore,
+        new_live_until_ledger,
+    }
+    .publish(env);
+
+    Ok(payout)
+}
+
 #[contract]
 pub struct ForeverEndowmentContract;
 
@@ -688,69 +763,66 @@ impl ForeverEndowmentContract {
             return Err(EndowmentError::InvalidProof);
         }
 
-        let payout = if is_restore {
-            endowment
-                .bounty_per_bump
-                .checked_mul(2)
-                .ok_or(EndowmentError::Overflow)?
-        } else {
-            endowment.bounty_per_bump
-        };
-
-        if endowment.accrued_yield >= payout {
-            endowment.accrued_yield -= payout;
-        } else if endowment.allow_principal_fallback {
-            let total_available = endowment
-                .accrued_yield
-                .checked_add(endowment.principal)
-                .ok_or(EndowmentError::Overflow)?;
-            if total_available < payout {
-                return Err(EndowmentError::InsufficientFunds);
-            }
-            let remainder = payout - endowment.accrued_yield;
-            endowment.accrued_yield = 0;
-            endowment.principal -= remainder;
-            if remainder > 0 {
-                if let Some(vault) = endowment.yield_vault.clone() {
-                    let contract_addr = env.current_contract_address();
-                    let withdrawn =
-                        YieldVaultClient::new(&env, &vault).withdraw(&contract_addr, &remainder);
-                    if withdrawn < remainder {
-                        return Err(EndowmentError::InsufficientFunds);
-                    }
-                }
-            }
-        } else {
-            return Err(EndowmentError::InsufficientFunds);
-        }
-
-        endowment.last_bump_ledger = current_ledger;
-        endowment.total_bumps = endowment
-            .total_bumps
-            .checked_add(1)
-            .ok_or(EndowmentError::Overflow)?;
-
-        let contract_addr = env.current_contract_address();
-        token::Client::new(&env, &endowment.token).transfer(&contract_addr, &keeper, &payout);
-
-        env.storage().persistent().set(&key, &endowment);
-        extend_self_ttls(
+        payout_bounty(
             &env,
             &key,
+            target_contract,
+            keeper,
+            is_restore,
+            new_live_until_ledger,
+            current_ledger,
+            &mut endowment,
+        )
+    }
+
+    /// Permissionless, trustless TTL bump and bounty claim.
+    /// Any caller can invoke this after cooldown: the contract atomically extends
+    /// `target_contract`'s instance and WASM code TTL on-chain via `env.deployer().extend_ttl`
+    /// before paying the 1x bounty from `accrued_yield` (or `principal` if fallback enabled).
+    pub fn execute_bump(
+        env: Env,
+        target_contract: Address,
+        caller: Address,
+    ) -> Result<i128, EndowmentError> {
+        caller.require_auth();
+
+        let key = DataKey::Endowment(target_contract.clone());
+        let mut endowment: Endowment = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EndowmentError::EndowmentNotFound)?;
+
+        if !endowment.active {
+            return Err(EndowmentError::EndowmentInactive);
+        }
+
+        let current_ledger = env.ledger().sequence();
+        let next_allowed = endowment
+            .last_bump_ledger
+            .checked_add(endowment.cooldown_ledgers)
+            .ok_or(EndowmentError::Overflow)?;
+        if current_ledger < next_allowed {
+            return Err(EndowmentError::CooldownActive);
+        }
+
+        env.deployer().extend_ttl(
+            target_contract.clone(),
             endowment.min_ttl_ledgers,
             endowment.extend_to_ledgers,
         );
 
-        BountyClaimed {
+        let new_live_until_ledger = current_ledger.saturating_add(endowment.extend_to_ledgers);
+        payout_bounty(
+            &env,
+            &key,
             target_contract,
-            keeper,
-            payout,
-            is_restore,
+            caller,
+            false,
             new_live_until_ledger,
-        }
-        .publish(&env);
-
-        Ok(payout)
+            current_ledger,
+            &mut endowment,
+        )
     }
 
     /// Sponsor-only withdrawal of principal (plus any remaining yield when withdrawing full principal).
