@@ -171,13 +171,12 @@ fn authorize_vault_transfer(
 fn payout_bounty(
     env: &Env,
     key: &DataKey,
-    target_contract: Address,
     keeper: Address,
     is_restore: bool,
     new_live_until_ledger: u32,
-    current_ledger: u32,
     endowment: &mut Endowment,
 ) -> Result<i128, EndowmentError> {
+    let current_ledger = env.ledger().sequence();
     let payout = if is_restore {
         endowment
             .bounty_per_bump
@@ -232,7 +231,7 @@ fn payout_bounty(
     );
 
     BountyClaimed {
-        target_contract,
+        target_contract: endowment.target_contract.clone(),
         keeper,
         payout,
         is_restore,
@@ -766,11 +765,9 @@ impl ForeverEndowmentContract {
         payout_bounty(
             &env,
             &key,
-            target_contract,
             keeper,
             is_restore,
             new_live_until_ledger,
-            current_ledger,
             &mut endowment,
         )
     }
@@ -816,11 +813,9 @@ impl ForeverEndowmentContract {
         payout_bounty(
             &env,
             &key,
-            target_contract,
             caller,
             false,
             new_live_until_ledger,
-            current_ledger,
             &mut endowment,
         )
     }
